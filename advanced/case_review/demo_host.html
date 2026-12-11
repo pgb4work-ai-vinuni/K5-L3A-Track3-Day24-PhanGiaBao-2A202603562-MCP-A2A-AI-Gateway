@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MCP Apps demo host · case-review</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; font: 14px/1.4 system-ui, "Segoe UI", sans-serif; display: grid; grid-template-columns: 300px 1fr; height: 100vh; }
+  aside { border-right: 1px solid #8884; overflow: auto; padding: 12px; }
+  main { padding: 12px; overflow: auto; }
+  h1 { font-size: 15px; margin: 0 0 8px; }
+  .case { display: block; width: 100%; text-align: left; padding: 6px 8px; margin: 2px 0; border: 1px solid #8883; border-radius: 6px; background: none; color: inherit; cursor: pointer; font: inherit; }
+  .case:hover, .case.active { border-color: #2e548a; }
+  .case small { display: block; color: #888; }
+  .flag { color: #c26a00; }
+  iframe { width: 100%; border: 1px solid #8884; border-radius: 8px; min-height: 200px; }
+  #log { font: 11px ui-monospace, Consolas, monospace; color: #888; white-space: pre-wrap; max-height: 160px; overflow: auto; border-top: 1px solid #8884; margin-top: 10px; padding-top: 6px; }
+  input { width: 100%; padding: 4px; margin-bottom: 8px; font: inherit; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>case-review · cases</h1>
+  <input id="filter" placeholder="filter: case id or issue">
+  <div id="cases"></div>
+</aside>
+<main>
+  <div id="frame-slot">Pick a case on the left.</div>
+  <div id="log"></div>
+</main>
+<script>
+(() => {
+  "use strict";
+  const PROTOCOL_VERSION = "2026-01-26";
+  let tools = {}, uiHtml = null, frame = null, pendingResult = null, pendingInput = null, allCases = [];
+  const log = (s) => { const el = document.getElementById("log"); el.textContent += s + "\n"; el.scrollTop = el.scrollHeight; };
+  const api = async (path, opts) => { const r = await fetch(path, opts); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; };
+  const callTool = (name, args, fromApp) => api("/api/call", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, arguments: args, from_app: fromApp }) });
+
+  async function boot() {
+    for (const t of await api("/api/tools")) tools[t.name] = t;
+    const uri = tools.review_case._meta.ui.resourceUri;
+    const res = await api("/api/resource?uri=" + encodeURIComponent(uri));
+    uiHtml = res.contents[0];
+    log("resources/read " + uri + " → " + uiHtml.mimeType);
+    await loadCases();
+  }
+  async function loadCases() {
+    const r = await callTool("list_cases", {}, false);
+    allCases = r.structuredContent.cases; renderCases();
+  }
+  function renderCases() {
+    const q = document.getElementById("filter").value.toLowerCase();
+    const box = document.getElementById("cases"); box.replaceChildren();
+    for (const c of allCases.filter((c) => (c.case_id + " " + c.primary_issue).toLowerCase().includes(q))) {
+      const b = document.createElement("button"); b.className = "case";
+      b.textContent = c.case_id; b.dataset.id = c.case_id;
+      if (c.flagged) { const f = document.createElement("span"); f.className = "flag"; f.textContent = " ⚑"; b.append(f); }
+      const s = document.createElement("small"); s.textContent = c.primary_issue + " · " + c.recommended_refund_brl + " BRL"; b.append(s);
+      b.onclick = () => openCase(c.case_id); box.append(b);
+    }
+  }
+  document.getElementById("filter").oninput = renderCases;
+
+  async function openCase(caseId) {
+    document.querySelectorAll(".case").forEach((b) => b.classList.toggle("active", b.dataset.id === caseId));
+    pendingInput = { arguments: { case_id: caseId } };
+    pendingResult = await callTool("review_case", { case_id: caseId }, false);   // model-side call
+    log("tools/call review_case(" + caseId + ")");
+    frame = document.createElement("iframe");
+    frame.setAttribute("sandbox", "allow-scripts");        // không allow-same-origin
+    frame.srcdoc = uiHtml.text;
+    document.getElementById("frame-slot").replaceChildren(frame);
+  }
+
+  const toApp = (msg) => frame && frame.contentWindow.postMessage({ jsonrpc: "2.0", ...msg }, "*");
+  window.addEventListener("message", async (event) => {
+    if (!frame || event.source !== frame.contentWindow) return;   // chỉ nhận từ iframe của app
+    const msg = event.data; if (!msg || msg.jsonrpc !== "2.0") return;
+    log("app → host " + (msg.method || "response"));
+    if (msg.method === "ui/initialize") {
+      toApp({ id: msg.id, result: { protocolVersion: PROTOCOL_VERSION, hostInfo: { name: "case-review-demo-host", version: "1.0.0" }, hostCapabilities: { serverTools: {} }, hostContext: { theme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light" } } });
+    } else if (msg.method === "ui/notifications/initialized") {
+      toApp({ method: "ui/notifications/tool-input", params: pendingInput });
+      toApp({ method: "ui/notifications/tool-result", params: pendingResult });
+      log("host → app tool-input, tool-result");
+    } else if (msg.method === "tools/call") {
+      try {
+        const result = await callTool(msg.params.name, msg.params.arguments || {}, true);
+        toApp({ id: msg.id, result }); log("tools/call " + msg.params.name + " (from app) ok");
+        await loadCases();
+      } catch (err) { toApp({ id: msg.id, error: { code: -32000, message: String(err.message || err) } }); log("tools/call refused: " + err.message); }
+    } else if (msg.method === "ui/notifications/size-changed") {
+      frame.style.height = (msg.params.height + 4) + "px";
+    } else if (msg.id !== undefined) {
+      toApp({ id: msg.id, error: { code: -32601, message: "method not supported by demo host" } });
+    }
+  });
+  boot().catch((e) => log("boot failed: " + e.message));
+})();
+</script>
+</body>
+</html>

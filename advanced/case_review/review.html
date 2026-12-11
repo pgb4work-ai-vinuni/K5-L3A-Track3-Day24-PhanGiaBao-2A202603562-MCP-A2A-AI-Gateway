@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Case review</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --muted: #888; --ok: #2f8f5b; --warn: #c26a00; --bad: #c0392b; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 18px 0 6px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .pill { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 12px; }
+  .pill.action_required { border-color: var(--warn); color: var(--warn); }
+  .pill.no_action { border-color: var(--ok); color: var(--ok); }
+  .pill.needs_investigation { border-color: var(--bad); color: var(--bad); }
+  .big { font-size: 22px; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); }
+  code, .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; }
+  .unlinked { color: var(--bad); font-weight: 600; }
+  .empty { color: var(--muted); font-style: italic; }
+  .flagbox { margin-top: 18px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+  select, button { font: inherit; padding: 4px 8px; }
+  #status { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <h1 id="title">Case review</h1>
+  <div id="status">Waiting for the host…</div>
+  <div id="content" hidden>
+    <div class="row">
+      <span id="issue" class="pill"></span><span id="case-status" class="pill"></span>
+      <span id="confidence" class="pill"></span>
+    </div>
+    <h2>Refund</h2>
+    <div class="big" id="refund"></div>
+    <table id="refund-lines"><thead><tr><th>reason_code</th><th>amount (BRL)</th><th>entity_id</th></tr></thead><tbody></tbody></table>
+    <h2>Responsible parties</h2><div id="parties"></div>
+    <h2>Data conflicts</h2>
+    <table id="conflicts"><thead><tr><th>field</th><th>sources</th><th>selected</th><th>resolution</th></tr></thead><tbody></tbody></table>
+    <h2>Evidence → agent</h2>
+    <table id="evidence"><thead><tr><th>evidence_ref</th><th>consumed by</th><th>tool</th></tr></thead><tbody></tbody></table>
+    <h2>Trace timeline</h2>
+    <table id="timeline"><thead><tr><th>time (UTC)</th><th>actor</th><th>event</th><th>target / tool</th><th>decision</th></tr></thead><tbody></tbody></table>
+    <div class="flagbox">
+      <div class="row">
+        <strong>Flag for re-review:</strong>
+        <select id="reason">
+          <option>NEEDS_HUMAN_REVIEW</option><option>WRONG_PRIMARY_ISSUE</option>
+          <option>WRONG_REFUND_AMOUNT</option><option>WRONG_RESPONSIBLE_PARTY</option>
+          <option>EVIDENCE_NOT_LINKED</option>
+        </select>
+        <button id="flag-btn" type="button">Flag case</button>
+      </div>
+      <div id="flags"></div>
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+  "use strict";
+  const PROTOCOL_VERSION = "2026-01-26";
+  let nextId = 1;
+  const pending = new Map();
+  let current = null;           // structuredContent của review_case đang hiển thị
+
+  // ---- JSON-RPC qua postMessage, chỉ với host (window.parent) -------------------------
+  function send(msg) { window.parent.postMessage({ jsonrpc: "2.0", ...msg }, "*"); }
+  function request(method, params) {
+    const id = nextId++;
+    send({ id, method, params });
+    return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+  }
+  function notify(method, params) { send({ method, params }); }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;          // chỉ tin message từ host
+    const msg = event.data;
+    if (!msg || msg.jsonrpc !== "2.0") return;
+    if (msg.id !== undefined && pending.has(msg.id) && !msg.method) {
+      const p = pending.get(msg.id); pending.delete(msg.id);
+      msg.error ? p.reject(msg.error) : p.resolve(msg.result);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-input") {
+      const args = (msg.params && msg.params.arguments) || {};
+      setStatus("Loading " + (args.case_id || "case") + "…");
+    } else if (msg.method === "ui/notifications/tool-result") {
+      const result = msg.params || {};
+      if (result.isError) { setStatus(textOf(result) || "Tool error"); return; }
+      if (result.structuredContent) render(result.structuredContent);
+    } else if (msg.id !== undefined && msg.method) {
+      send({ id: msg.id, result: {} });                  // ví dụ ui/resource-teardown
+    }
+  });
+
+  // ---- render: chỉ gán textContent, không chèn HTML thô ------------------------
+  const $ = (id) => document.getElementById(id);
+  function el(tag, text, cls) {
+    const node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (cls) node.className = cls;
+    return node;
+  }
+  function setStatus(text) { $("status").textContent = text; }
+  function textOf(result) {
+    return (result.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+  }
+  function fillRows(tableId, rows, emptyText) {
+    const body = $(tableId).querySelector("tbody");
+    body.replaceChildren();
+    if (!rows.length) {
+      const tr = el("tr"); const td = el("td", emptyText, "empty");
+      td.colSpan = $(tableId).querySelectorAll("th").length; tr.append(td); body.append(tr); return;
+    }
+    for (const cells of rows) {
+      const tr = el("tr");
+      for (const c of cells) tr.append(c instanceof Node ? wrap(c) : el("td", c));
+      body.append(tr);
+    }
+  }
+  function wrap(node) { const td = el("td"); td.append(node); return td; }
+
+  function render(r) {
+    current = r;
+    $("title").textContent = "Case review · " + r.case_id;
+    const a = r.assessment || {};
+    $("issue").textContent = a.primary_issue || "?";
+    $("case-status").textContent = a.case_status || "?";
+    $("case-status").className = "pill " + (a.case_status || "");
+    $("confidence").textContent = "confidence " + a.confidence;
+    $("refund").textContent = Number(r.recommended_refund_brl || 0).toFixed(2) + " BRL";
+    fillRows("refund-lines", (r.refund_lines || []).map((l) =>
+      [l.reason_code, Number(l.amount_brl).toFixed(2), el("span", l.entity_id || "-", "mono")]), "no refund");
+    const parties = r.responsible_parties || [];
+    $("parties").replaceChildren(...(parties.length
+      ? parties.map((p) => el("span", p.party_type + (p.party_id ? ": " + p.party_id : ""), "pill"))
+      : [el("span", "none", "empty")]));
+    fillRows("conflicts", (r.data_conflicts || []).map((c) =>
+      [c.field, (c.sources || []).join(" vs "), c.selected_source || "-", c.resolution_code]), "no conflict");
+    fillRows("evidence", (r.evidence || []).map((e) => [
+      el("span", e.evidence_ref, "mono"),
+      e.linked ? e.consumed_by.join(", ") : el("span", "not linked", "unlinked"),
+      (e.tools || []).join(", ") || "-"]), "no evidence cited");
+    fillRows("timeline", (r.timeline || []).map((t) => [
+      (t.occurred_at || "").replace("T", " ").replace("Z", ""), t.actor, t.event_type,
+      t.target || t.tool_name || "", t.decision_code || ""]), "no trace events");
+    renderFlags(r.flags || []);
+    $("content").hidden = false;
+    const unlinked = (r.unlinked_refs || []).length;
+    setStatus(unlinked ? unlinked + " cited evidence ref(s) have no tool_result_consumed" : "All cited evidence is linked in the trace.");
+  }
+  function renderFlags(flags) {
+    $("flags").replaceChildren(...flags.map((f) => el("div", "⚑ " + f.reason_code + " · " + f.flagged_at)));
+  }
+
+  // ---- flag_case: tool chỉ cho UI gọi --------------------------------------------------
+  $("flag-btn").addEventListener("click", async () => {
+    if (!current) return;
+    const reason_code = $("reason").value;
+    $("flag-btn").disabled = true;
+    try {
+      const result = await request("tools/call", { name: "flag_case", arguments: { case_id: current.case_id, reason_code } });
+      const sc = (result && result.structuredContent) || {};
+      if (result && result.isError) { setStatus(textOf(result)); return; }
+      const flags = (current.flags || []).filter((f) => f.reason_code !== reason_code);
+      if (sc.flag) flags.push(sc.flag);
+      current.flags = flags; renderFlags(flags);
+      setStatus(sc.created ? "Flagged: " + reason_code : "Already flagged: " + reason_code);
+    } catch (err) {
+      setStatus("Flag failed: " + ((err && err.message) || err));
+    } finally { $("flag-btn").disabled = false; }
+  });
+
+  // ---- size-changed khi nội dung đổi kích thước ---------------------------------------
+  let lastH = 0;
+  new ResizeObserver(() => {
+    const h = Math.ceil(document.documentElement.scrollHeight);
+    if (h !== lastH) { lastH = h; notify("ui/notifications/size-changed", { width: document.documentElement.scrollWidth, height: h }); }
+  }).observe(document.body);
+
+  // ---- handshake: ui/initialize → ui/notifications/initialized -------------------------
+  request("ui/initialize", {
+    protocolVersion: PROTOCOL_VERSION,
+    appInfo: { name: "case-review", version: "1.0.0" },
+    appCapabilities: {},
+  }).then(() => {
+    notify("ui/notifications/initialized", {});
+    setStatus("Connected. Waiting for review_case result…");
+  }).catch((err) => setStatus("Host refused ui/initialize: " + JSON.stringify(err)));
+})();
+</script>
+</body>
+</html>

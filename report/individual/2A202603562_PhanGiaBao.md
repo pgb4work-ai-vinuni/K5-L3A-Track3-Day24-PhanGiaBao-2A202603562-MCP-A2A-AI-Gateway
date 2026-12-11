@@ -135,4 +135,22 @@ AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người �
 
 ## 6. Bonus (nếu làm)
 
-Không làm bài nâng cao.
+**Bài 1 · MCP Apps: màn hình duyệt case có người kiểm tra** (thư mục [`advanced/`](../../advanced/README.md)). Không làm bài 2 (AG-UI).
+
+- **Server `case-review`** (`advanced/case_review/server.py`): `MCPServer` với extension `Apps`, gồm 4 tool:
+  - `review_case(case_id)`: gắn UI `ui://case-review/review.html`; trả `structuredContent` gồm kết luận, refund, bên chịu trách nhiệm, `data_conflicts`, timeline trace, và bảng evidence → agent đã `tool_result_consumed` ref đó.
+  - `flag_case(case_id, reason_code)`: chỉ UI gọi được (`visibility=["app"]`), idempotent, ghi `review/flags.jsonl`.
+  - `list_cases()` và `list_flagged()`: cho model.
+
+  Server chỉ đọc `outputs/` và `traces/`, và kiểm `case_id` bằng `CASE_ID_PATTERN` trước khi đọc file.
+- **UI** (`review.html`): HTML thuần, tự chứa; bắt tay `ui/initialize` → `initialized`, nhận `tool-input` / `tool-result`, gọi `tools/call flag_case`, gửi `size-changed`; chỉ nhận message từ `window.parent`, render bằng `textContent`.
+- **Cách chạy:** `python -m pytest -q advanced/tests` (14 test); demo `python advanced/run_demo_host.py --root . --port 8003` rồi mở `http://127.0.0.1:8003`; server riêng cho host khác `python advanced/run_case_review.py --port 8002`.
+- **Test:** 14/14 pass với client in-process `mcp.Client(build_server(root))`. Các test kiểm: `_meta.ui.resourceUri` và `visibility=["app"]`; MIME `text/html;profile=mcp-app`; phát hiện ref không có `tool_result_consumed`; từ chối 5 biến thể path traversal như `../secrets`; `flag_case` gọi 2 lần chỉ tạo 1 dòng và `outputs/` không đổi; `reason_code` sai bị từ chối.
+- **Kết quả trên output thật của lần `final`:** 100 case, **0** ref được trích mà không liên kết trong trace.
+- **Demo:** host MCP Apps tối giản tự viết (`demo_host.py`) chạy trong Chromium. Duyệt 3 case `L3A_MOCK_007`, `L3A_MOCK_005`, `L3A_MOCK_063`, rồi đánh dấu `L3A_MOCK_063` với `WRONG_RESPONSIBLE_PARTY`; bấm lần 2 báo "Already flagged". Không có lỗi JavaScript.
+
+![Duyệt L3A_MOCK_063](../../advanced/screenshots/case_review_L3A_MOCK_063.png)
+
+![Đánh dấu L3A_MOCK_063](../../advanced/screenshots/case_review_flag_L3A_MOCK_063.png)
+
+Các ảnh khác: [`L3A_MOCK_007`](../../advanced/screenshots/case_review_L3A_MOCK_007.png), [`L3A_MOCK_005`](../../advanced/screenshots/case_review_L3A_MOCK_005.png).
